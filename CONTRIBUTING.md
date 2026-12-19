@@ -19,13 +19,13 @@ long-lived API tokens are stored anywhere.
 
 1. Create accounts on [PyPI](https://pypi.org) and [TestPyPI](https://test.pypi.org), and enable 2FA on both.
 2. Register the project as a **pending publisher** on each site
-   (*Account settings → Publishing → Add a new pending publisher*):
+   (_Account settings → Publishing → Add a new pending publisher_):
    - PyPI project name: `sgqrgen`
    - Owner / repository: `jakelime` / `sgqr-generator`
    - Workflow name: `publish.yml`
    - Environment name: `pypi` (use `testpypi` on TestPyPI)
 3. In GitHub, create the environments `pypi` and `testpypi`
-   (*Settings → Environments*). Add a required reviewer to `pypi` so a human
+   (_Settings → Environments_). Add a required reviewer to `pypi` so a human
    approves every real release.
 4. Add the workflow from [Automated release](#automated-release-recommended) at `.github/workflows/publish.yml`.
 
@@ -97,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: testpypi
     permissions:
-      id-token: write          # required for Trusted Publishing
+      id-token: write # required for Trusted Publishing
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -109,7 +109,7 @@ jobs:
   publish-pypi:
     needs: publish-testpypi
     runs-on: ubuntu-latest
-    environment: pypi          # protected: requires manual approval
+    environment: pypi # protected: requires manual approval
     permissions:
       id-token: write
     steps:
@@ -127,10 +127,12 @@ TestPyPI and then PyPI, and the PyPI job waits for approval.
 ### Manual release (fallback)
 
 Only use this if automation is unavailable. Use a **project-scoped API token**
-(PyPI → *Account settings → API tokens*), never your password, and never commit it.
+(PyPI → _Account settings → API tokens_), never your password, and never commit it.
 
 ```bash
 # Dry run against TestPyPI first
+export TEST_PYPI_TOKEN="your-token-here"
+
 uv publish --publish-url https://test.pypi.org/legacy/ --token "$TEST_PYPI_TOKEN"
 
 # Real release
