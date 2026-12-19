@@ -1,17 +1,241 @@
-import segno
+"""Parse, modify and re-generate SGQR / PayNow payment QR codes.
+
+SGQR is Singapore's unified payment QR standard. It follows the EMVCo
+Merchant-Presented Mode (MPM) specification, where the payload is a flat
+sequence of Tag-Length-Value (TLV) data objects::
+
+    <tag:2 digits><length:2 digits><value:length chars>
+
+Some values (e.g. Merchant Account Information, Tags 26-51) are themselves
+TLV-encoded "templates" containing nested sub-tags.
+
+Tags relevant to this module:
+
+    ====  ==========================================================
+    Tag   Meaning
+    ====  ==========================================================
+    00    Payload Format Indicator (always "01")
+    01    Point of Initiation Method ("11" = static, "12" = dynamic)
+    26-51 Merchant Account Information templates (PayNow lives here,
+          identified by sub-tag 00 == "SG.PAYNOW")
+    54    Transaction Amount (e.g. "8.00")
+    62    Additional Data Field Template (sub-tag 01 = bill/reference)
+    63    CRC-16/CCITT-FALSE checksum; must be the last object
+    ====  ==========================================================
+
+Typical usage::
+
+    gen = SgQRGenerator(sgqr_str)
+    gen.change_price(Decimal("8.00")).change_comments("membership")
+    gen.output_qrcode("output-qrcode.png")
+"""
+
+import logging
+import re
 from decimal import Decimal
+
+import segno
+
+lg = logging.getLogger(__name__)
+
+# Matches any character outside ASCII alphanumeric, literal space, underscore, or hyphen.
+# The hyphen stays at the end so it is treated literally; a literal space rejects \t and \n.
+_INVALID_CHARS_PATTERN = re.compile(r"[^A-Za-z0-9 _-]")
+
+
+def validate_comments(text: str, allowed_length: int = 25) -> str:
+    """Validate that a string is empty or contains only allowed ASCII characters.
+
+    Allowed characters:
+      - ASCII letters (`A-Z`, `a-z`)
+      - ASCII digits (`0-9`)
+      - Literal spaces (` `), underscores (`_`), and hyphens (`-`)
+
+    Unlike ``\\w`` or ``^...$`` patterns, this restricts letters and digits to
+    ASCII and rejects tabs, newlines (including trailing ``\\n``), and other
+    whitespace characters.
+
+    Args:
+        text: The input string to validate. Empty strings are allowed.
+
+    Returns:
+        The original validated string unchanged.
+
+    Raises:
+        ValueError: If ``text`` contains one or more disallowed characters.
+
+    Examples:
+        >>> validate_string("")
+        ''
+        >>> validate_string("Hello_World-123")
+        'Hello_World-123'
+        >>> validate_string("bad@input!")
+        Traceback (most recent call last):
+            ...
+        ValueError: Invalid characters found: '@!'
+    """
+    if match := _INVALID_CHARS_PATTERN.search(text):
+        # Deduplicate invalid characters in first-seen order, starting from the first match.
+        unique_invalid = "".join(
+            dict.fromkeys(_INVALID_CHARS_PATTERN.findall(text, match.start()))
+        )
+        raise ValueError(f"Invalid characters found: {unique_invalid!r}")
+
+    if len(text) > allowed_length:
+        raise ValueError(
+            f"Length of comments must not exceed {allowed_length} characters."
+        )
+
+    return text
 
 
 class SgQRGenerator:
-    def __init__(self, initial_sgqr_str: str):
+    """Load an existing SGQR payload, edit its fields and emit a valid new one.
+
+    Every mutating method rebuilds :attr:`qr` immediately (including a fresh
+    CRC), so :attr:`qr` is always a valid, ready-to-encode payload.
+    Mutating methods return ``self`` to allow chaining.
+
+    Attributes:
+        qr: The current SGQR payload string, including the Tag 63 CRC.
+        lock_comments: Whether the payment reference (Tag 62) should be
+            non-editable in the payer's banking app.
+        lock_amount: Whether the amount (Tag 54) should be non-editable in
+            the payer's banking app.
+    """
+
+    def __init__(
+        self,
+        initial_sgqr_str: str,
+        lock_comments: bool = True,
+        lock_amount: bool = True,
+    ):
+        """Parse ``initial_sgqr_str`` and apply the requested lock settings.
+
+        Args:
+            initial_sgqr_str: An existing SGQR payload, typically obtained by
+                scanning a bank-generated PayNow QR code. Any existing CRC is
+                discarded and recomputed.
+            lock_comments: If True, mark the QR as dynamic (Tag 01 = "12") so
+                banking apps treat the reference in Tag 62 as read-only.
+                If False, mark it as static (Tag 01 = "11").
+            lock_amount: If True, set the PayNow "amount editable" flag
+                (sub-tag 03) to "0" so the payer cannot change the amount.
+                If False, set it to "1".
+
+        Raises:
+            ValueError: If ``initial_sgqr_str`` is empty or None.
+        """
         if not initial_sgqr_str:
             raise ValueError("initial_sgqr_str cannot be empty")
+        self.lock_comments = lock_comments
+        self.lock_amount = lock_amount
+        # Internal tag -> value map; the source of truth that `qr` is built from.
         self._tags = self.parse_sgqr(initial_sgqr_str)
-        self.qr = initial_sgqr_str
+        self._apply_locks()
+        self.qr = self.build_sgqr(self._tags)
+
+    def _apply_locks(self) -> None:
+        """Write the lock settings into the internal tag map.
+
+        - ``lock_comments`` -> Tag 01 (Point of Initiation Method).
+        - ``lock_amount``   -> sub-tag 03 of the PayNow template.
+
+        Note:
+            Whether a reference is actually shown as read-only is decided by
+            each banking app; EMVCo has no dedicated "lock reference" flag,
+            so the dynamic-QR marker is the closest standard signal.
+
+            If no PayNow template is found (e.g. a non-PayNow SGQR, or a
+            malformed payload), ``lock_amount`` is silently not applied.
+        """
+        # Tag 01: "12" = dynamic (single-use, fields locked), "11" = static.
+        self._tags["01"] = "12" if self.lock_comments else "11"
+
+        # Merchant Account Information may sit in any tag from 26 to 51; the
+        # PayNow one is identified by its GUID in sub-tag 00.
+        for tag, val in self._tags.items():
+            if not tag.isdigit() or not (26 <= int(tag) <= 51):
+                continue
+            sub_tags = self._parse_tlv(val)
+            if sub_tags.get("00", "").upper() == "SG.PAYNOW":
+                # Sub-tag 03 (amount editable): "0" = locked, "1" = editable.
+                sub_tags["03"] = "0" if self.lock_amount else "1"
+                self._tags[tag] = self._build_tlv(sub_tags)
+                break
+
+    @staticmethod
+    def _parse_tlv(tlv_str: str, stop_at_crc: bool = False) -> dict[str, str]:
+        """Decode a TLV string into a ``{tag: value}`` dict.
+
+        Parsing is lenient: it stops quietly at the first truncated or
+        non-numeric length field instead of raising, and keeps whatever was
+        decoded up to that point. Duplicate tags keep the last value.
+
+        Args:
+            tlv_str: The TLV-encoded string (top-level payload or a nested
+                template value).
+            stop_at_crc: If True, stop after Tag 63 (CRC), ignoring any
+                trailing data. Use this for top-level payloads only, since
+                "63" may be a legitimate sub-tag inside templates.
+
+        Returns:
+            A dict mapping 2-character tag IDs to their raw string values,
+            in the order they appeared.
+        """
+        tags = {}
+        i = 0
+        while i < len(tlv_str):
+            # Need at least 2 chars of tag + 2 chars of length.
+            if i + 4 > len(tlv_str):
+                break
+            tag = tlv_str[i : i + 2]
+            length_str = tlv_str[i + 2 : i + 4]
+            try:
+                length = int(length_str)
+            except ValueError:
+                break
+            val = tlv_str[i + 4 : i + 4 + length]
+            tags[tag] = val
+            i += 4 + length
+            if stop_at_crc and tag == "63":
+                break
+        return tags
+
+    @staticmethod
+    def _build_tlv(tags: dict[str, str]) -> str:
+        """Encode a ``{tag: value}`` dict as a TLV string, ordered by tag ID.
+
+        Sorting keeps Tag 00 first, as EMVCo requires. Lengths are written as
+        2-digit character counts, so each value must be at most 99 chars.
+
+        Args:
+            tags: Mapping of 2-character tag IDs to string values.
+
+        Returns:
+            The concatenated TLV string.
+        """
+        parts = []
+        for tag in sorted(tags.keys()):
+            val = tags[tag]
+            parts.append(f"{tag}{len(val):02d}{val}")
+        return "".join(parts)
 
     @staticmethod
     def crc16(data: bytes) -> int:
-        """Computes the CRC-16/CCITT-FALSE checksum for the given data."""
+        """Compute the CRC-16/CCITT-FALSE checksum required by EMVCo Tag 63.
+
+        Parameters: polynomial 0x1021, initial value 0xFFFF, no input/output
+        reflection, no final XOR.
+
+        Args:
+            data: Bytes to checksum. For SGQR this is the whole payload up to
+                and including the ``"6304"`` tag/length prefix of Tag 63.
+
+        Returns:
+            The 16-bit checksum as an int (format with ``:04X`` for the
+            payload).
+        """
         crc = 0xFFFF
         for byte in data:
             crc ^= byte << 8
@@ -20,62 +244,92 @@ class SgQRGenerator:
                     crc = (crc << 1) ^ 0x1021
                 else:
                     crc <<= 1
-                crc &= 0xFFFF
+                crc &= 0xFFFF  # keep it 16-bit
         return crc
 
     @staticmethod
     def parse_sgqr(sgqr_str: str) -> dict[str, str]:
-        """Parses a Tag-Length-Value (TLV) encoded SGQR string into a dictionary."""
-        tags = {}
-        i = 0
-        while i < len(sgqr_str):
-            if i + 4 > len(sgqr_str):
-                break
-            tag = sgqr_str[i : i + 2]
-            length_str = sgqr_str[i + 2 : i + 4]
-            try:
-                length = int(length_str)
-            except ValueError:
-                break
-            val = sgqr_str[i + 4 : i + 4 + length]
-            tags[tag] = val
-            i += 4 + length
-            if tag == "63":
-                break
-        return tags
+        """Decode a top-level SGQR payload into a ``{tag: value}`` dict.
+
+        Nested templates (e.g. Tag 26 PayNow, Tag 62) are returned as raw
+        TLV strings; pass them to :meth:`_parse_tlv` to decode further.
+        The CRC is returned as-is under ``"63"`` and is not verified.
+
+        Args:
+            sgqr_str: The full SGQR payload string.
+
+        Returns:
+            A dict mapping top-level tag IDs to their raw values.
+        """
+        return SgQRGenerator._parse_tlv(sgqr_str, stop_at_crc=True)
 
     @staticmethod
     def build_sgqr(tags: dict[str, str]) -> str:
-        """Builds a TLV-encoded SGQR string from a tags dictionary, recomputing Tag 63 (CRC)."""
-        parts = []
-        # Build all tags except Tag 63 (CRC)
-        for tag in sorted(tags.keys()):
-            if tag == "63":
-                continue
-            val = tags[tag]
-            parts.append(f"{tag}{len(val):02d}{val}")
+        """Encode a ``{tag: value}`` dict as a complete SGQR payload.
 
-        partial_str = "".join(parts) + "6304"
+        Any existing Tag 63 in ``tags`` is ignored; a fresh CRC is computed
+        over the encoded payload plus the ``"6304"`` prefix and appended as
+        the final data object.
+
+        Args:
+            tags: Mapping of top-level tag IDs to string values.
+
+        Returns:
+            A valid SGQR payload string ending with ``6304XXXX``.
+        """
+        non_crc_tags = {tag: val for tag, val in tags.items() if tag != "63"}
+        # The CRC covers its own tag ID and length ("6304") but not its value.
+        partial_str = SgQRGenerator._build_tlv(non_crc_tags) + "6304"
         crc_val = SgQRGenerator.crc16(partial_str.encode("utf-8"))
         return f"{partial_str}{crc_val:04X}"
 
     def change_price(self, amount: Decimal) -> "SgQRGenerator":
-        """Changes the price (Tag 54) in the SGQR string and returns the generator."""
+        """Set the transaction amount (Tag 54).
+
+        A ``Decimal`` with exactly two decimal places is required to avoid
+        float rounding surprises and ambiguous inputs like ``Decimal("8")``.
+
+        Args:
+            amount: The amount in SGD, e.g. ``Decimal("8.00")``.
+
+        Returns:
+            ``self``, for method chaining.
+
+        Raises:
+            TypeError: If ``amount`` is not a ``Decimal``.
+            ValueError: If ``amount`` does not have exactly 2 decimal places,
+                or is not greater than zero.
+        """
         if not isinstance(amount, Decimal):
             raise TypeError("amount must be a Decimal instance")
         if amount.as_tuple().exponent != -2:
             raise ValueError("amount must have exactly 2 decimal places")
+        if amount <= 0:
+            raise ValueError("amount must be greater than zero")
         self._tags["54"] = f"{amount:.2f}"
         self.qr = self.build_sgqr(self._tags)
         return self
 
-    def change_comment(self, msg: str = "") -> "SgQRGenerator":
-        """Changes the payment comment/reference (Tag 62) in the SGQR string and returns the generator."""
+    def change_comments(self, msg: str = "") -> "SgQRGenerator":
+        """Set or clear the payment reference shown to the payer (Tag 62).
+
+        The message is stored as the Bill Number / Reference (sub-tag 01) of
+        the Additional Data Field Template. This replaces the entire Tag 62,
+        so any other sub-tags already present in it are discarded.
+
+        Args:
+            msg: The reference text, e.g. an invoice number. An empty string
+                removes Tag 62 entirely.
+
+        Returns:
+            ``self``, for method chaining.
+        """
         if not msg:
             self._tags.pop("62", None)
         else:
-            # Tag 62 is Additional Data Field Template
-            # Sub-tag 01 is Bill Number / Reference Number
+            msg = validate_comments(msg)
+            # Tag 62 = Additional Data Field Template;
+            # sub-tag 01 = Bill Number / Reference Number.
             sub_tag = "01"
             sub_len = f"{len(msg):02d}"
             tag_62_val = f"{sub_tag}{sub_len}{msg}"
@@ -83,7 +337,17 @@ class SgQRGenerator:
         self.qr = self.build_sgqr(self._tags)
         return self
 
-    def output_qrcode(self, outname: str = "output-qrcode.png"):
+    def output_qrcode(
+        self, outname: str = "output-qrcode.png", scale: int = 20, border: int = 2
+    ):
+        """Render the current payload (:attr:`qr`) to an image file.
+
+        Args:
+            outname: Output path. The format is inferred from the extension
+                by ``segno`` (e.g. ``.png``, ``.svg``, ``.pdf``).
+            scale: Size of each QR module in pixels (or units for vectors).
+            border: Quiet-zone width in modules around the code.
+        """
         qrcode = segno.make(self.qr)
-        qrcode.save(outname, scale=20, border=2)
-        print(f"generated qr code {outname=}")
+        qrcode.save(outname, scale=scale, border=border)
+        lg.info(f"generated qr code {outname=}")

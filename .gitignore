@@ -1,7 +1,7 @@
 # Created by https://www.toptal.com/developers/gitignore/api/python,macos,linux
 # Edit at https://www.toptal.com/developers/gitignore?templates=python,macos,linux
-
-output-*.png
+gitdiff*
+output-*.*
 
 ### Linux ###
 *~
