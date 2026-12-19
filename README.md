@@ -28,9 +28,7 @@ uv add sgqrgen
    1. Scan the QR code generated using any QR Reader.
    1. Get the string `sgqr_str = "00020101021125280009SG.PAYNOW010100211+659876543203011530370254040.005802SG5913TAN AH GAO 63042968"`
 
-1. Create an instance of the `SgQRGenerator` class with the `initial_string`.
-
-1. Here is a simple example of how to parse an existing SGQR code, modify the price and comment, and output the updated QR code image:
+1. Create an instance of the `SgQRGenerator` class with the initial string, then modify it and export:
 
    ```python
    from decimal import Decimal
@@ -39,26 +37,67 @@ uv add sgqrgen
    # Initial SGQR string (e.g. PayNow merchant QR code)
    sgqr_str = "00020101021125280009SG.PAYNOW010100211+659876543203011530370254040.005802SG5913TAN AH GAO 63042968"
 
-   # Initialize generator
+   # Initialize generator (amount and comments are locked by default)
    qr_gen = SgQRGenerator(sgqr_str)
 
-   # Modify amount to $8.00 and set comment/reference to "membership"
-   qr_gen.change_price(Decimal("8.00")).change_comment("membership")
+   # Set amount to $8.00 and the payment comment/reference
+   qr_gen.change_price(Decimal("8.00")).change_comments("shop-sku-001")
 
-   # Export updated QR code image
+   # Export the QR code image (format is inferred from the file extension)
    qr_gen.output_qrcode("output-qrcode.png")
+   qr_gen.output_qrcode("output-qrcode.svg", scale=10, border=2)
+   qr_gen.output_qrcode("output-qrcode.pdf", scale=50, border=4)
 
-   # Get updated raw SGQR string payload
+   # Get the updated raw SGQR string payload
    print("Updated payload:", qr_gen.qr)
    ```
 
+   See [example-default.py](example-default.py) for a version that reads the SGQR string from a `.env` file (`SGQR_STR=...`) using `python-dotenv`.
+
+## API
+
+### `SgQRGenerator(initial_sgqr_str, lock_comments=True, lock_amount=True)`
+
+| Parameter | Description |
+| --- | --- |
+| `initial_sgqr_str` | Existing SGQR payload. Must not be empty. The CRC is recomputed. |
+| `lock_comments` | `True` marks the QR as dynamic (Tag 01 = `12`) so banking apps treat the reference as read-only; `False` marks it static (`11`). |
+| `lock_amount` | `True` sets the PayNow "amount editable" flag (sub-tag 03 of the `SG.PAYNOW` template) to `0` (locked); `False` sets it to `1` (editable). |
+
+> [!NOTE]
+> The amount lock is an explicit flag in the PayNow spec. There is no dedicated "lock reference" flag, so `lock_comments` relies on the dynamic-QR marker; how the reference is displayed is up to each banking app. `lock_amount` only takes effect if the payload contains a PayNow template.
+
+### Methods
+
+All `change_*` methods return the generator, so calls can be chained. `qr` always holds the current valid payload.
+
+- `change_price(amount: Decimal)` - sets the amount (Tag 54).
+  - Raises `TypeError` if `amount` is not a `Decimal`.
+  - Raises `ValueError` if it does not have exactly 2 decimal places, or is zero or negative.
+- `change_comments(msg: str = "")` - sets the payment reference (Tag 62, sub-tag 01). An empty string removes it.
+  - Raises `ValueError` if `msg` is longer than 25 characters or contains characters other than ASCII letters, digits, space, `_` and `-`.
+- `output_qrcode(outname="output-qrcode.png", scale=20, border=2)` - saves the QR code image using `segno`. Progress is reported via `logging` (logger `sgqrgen.sgqrgen`, level `INFO`), not `print`.
+- `SgQRGenerator.parse_sgqr(str)`, `SgQRGenerator.build_sgqr(dict)`, `SgQRGenerator.crc16(bytes)` - static helpers for TLV parsing, payload building (with CRC) and checksum.
+
 ## Features
 
-- **TLV Parsing**: Easily decodes standard Tag-Length-Value SGQR payloads.
-- **Price Modification**: Update the transaction amount dynamically (Tag 54) with automatic formatting.
-- **Comment/Reference Update**: Add or update payment reference notes (Tag 62 / Sub-tag 01).
-- **CRC16 Verification**: Automatic recomputation of the CRC16 checksum (Tag 63) when the payload is built/modified.
-- **High-Quality QR Image Generation**: Utilizes `segno` to export QR codes in high-resolution scales.
+- **TLV Parsing**: Decodes standard Tag-Length-Value SGQR payloads, including nested templates.
+- **Price Modification**: Update the transaction amount (Tag 54) with strict validation (`Decimal`, 2 d.p., greater than zero).
+- **Comment/Reference Update**: Add or update the payment reference (Tag 62 / Sub-tag 01), validated for length and characters.
+- **Locking**: Prevent payers from editing the amount (`lock_amount`) and reference (`lock_comments`).
+- **CRC16 Recalculation**: The checksum (Tag 63) is recomputed on every change.
+- **QR Image Generation**: Uses `segno` to export PNG, SVG, PDF and other formats at configurable scale and border.
+
+## Requirements
+
+- Python 3.10 or newer
+
+## Development
+
+```bash
+uv sync
+uv run pytest
+```
 
 ## License
 
