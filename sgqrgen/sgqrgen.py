@@ -18,7 +18,9 @@ Tags relevant to this module:
     01    Point of Initiation Method ("11" = static, "12" = dynamic)
     26-51 Merchant Account Information templates (PayNow lives here,
           identified by sub-tag 00 == "SG.PAYNOW")
+    53    Transaction Currency (ISO 4217 numeric, e.g. "702" = SGD)
     54    Transaction Amount (e.g. "8.00")
+    59    Merchant Name (typically truncated to 24 chars)
     62    Additional Data Field Template (sub-tag 01 = bill/reference)
     63    CRC-16/CCITT-FALSE checksum; must be the last object
     ====  ==========================================================
@@ -35,6 +37,8 @@ import re
 from decimal import Decimal
 
 import segno
+
+from .enums import ISO_4217_CURRENCIES, PROXY_TYPES
 
 lg = logging.getLogger(__name__)
 
@@ -135,6 +139,26 @@ class SgQRGenerator:
         self._apply_locks()
         self.qr = self.build_sgqr(self._tags)
 
+    def _find_paynow_template(self) -> tuple[str, dict[str, str]] | None:
+        """Locate and parse the PayNow Merchant Account Information template.
+
+        EMVCo reserves Tags 26-51 for Merchant Account Information templates;
+        PayNow is identified by sub-tag 00 equal to ``"SG.PAYNOW"``
+        (case-insensitive).
+
+        Returns:
+            A ``(tag, sub_tags)`` tuple for the first matching PayNow template,
+            where ``sub_tags`` is the decoded inner TLV dict, or ``None`` if no
+            PayNow template is present.
+        """
+        for tag, val in self._tags.items():
+            if not tag.isdigit() or not (26 <= int(tag) <= 51):
+                continue
+            sub_tags = self._parse_tlv(val)
+            if sub_tags.get("00", "").upper() == "SG.PAYNOW":
+                return tag, sub_tags
+        return None
+
     def _apply_locks(self) -> None:
         """Write the lock settings into the internal tag map.
 
@@ -152,17 +176,12 @@ class SgQRGenerator:
         # Tag 01: "12" = dynamic (single-use, fields locked), "11" = static.
         self._tags["01"] = "12" if self.lock_comments else "11"
 
-        # Merchant Account Information may sit in any tag from 26 to 51; the
-        # PayNow one is identified by its GUID in sub-tag 00.
-        for tag, val in self._tags.items():
-            if not tag.isdigit() or not (26 <= int(tag) <= 51):
-                continue
-            sub_tags = self._parse_tlv(val)
-            if sub_tags.get("00", "").upper() == "SG.PAYNOW":
-                # Sub-tag 03 (amount editable): "0" = locked, "1" = editable.
-                sub_tags["03"] = "0" if self.lock_amount else "1"
-                self._tags[tag] = self._build_tlv(sub_tags)
-                break
+        paynow = self._find_paynow_template()
+        if paynow is not None:
+            tag, sub_tags = paynow
+            # Sub-tag 03 (amount editable): "0" = locked, "1" = editable.
+            sub_tags["03"] = "0" if self.lock_amount else "1"
+            self._tags[tag] = self._build_tlv(sub_tags)
 
     @staticmethod
     def _parse_tlv(tlv_str: str, stop_at_crc: bool = False) -> dict[str, str]:
@@ -351,3 +370,123 @@ class SgQRGenerator:
         qrcode = segno.make(self.qr)
         qrcode.save(outname, scale=scale, border=border)
         lg.info(f"generated qr code {outname=}")
+
+    # decoders
+
+    def decode_proxy_value(self) -> str | None:
+        """Return the PayNow proxy value (sub-tag 02), prefixed with its type.
+
+        Searches Merchant Account Information templates (Tags 26-51) for the
+        ``SG.PAYNOW`` entry, extracts sub-tag 02, and labels it using
+        :meth:`decode_proxy_type`:
+
+        - UEN proxies -> ``"UEN: 202655343KHGS"`` (ACRA UEN plus optional
+          3-character PayNow suffix).
+        - Mobile proxies -> ``"Mobile: +6598765432"``.
+        - If sub-tag 01 is absent, the raw sub-tag 02 value is returned
+          without a prefix.
+
+        Returns:
+            The formatted proxy value string, or ``None`` if no PayNow
+            template or sub-tag 02 is present.
+        """
+        paynow = self._find_paynow_template()
+        if paynow is None:
+            return None
+        _, sub_tags = paynow
+        value = sub_tags.get("02")
+        if value is None:
+            return None
+        proxy_type = self.decode_proxy_type()
+        if proxy_type:
+            return f"{proxy_type}: {value}"
+        return value
+
+    def decode_proxy_type(self) -> str | None:
+        """Return the PayNow proxy type (sub-tag 01) as a readable label.
+
+        Known PayNow proxy type codes are mapped as follows:
+
+        - ``"0"`` -> ``"Mobile"``
+        - ``"2"`` -> ``"UEN"``
+        - ``"3"`` -> ``"VPA"``
+
+        Unrecognized codes are returned unchanged so callers can still inspect
+        them without raising an error.
+
+        Returns:
+            The proxy type name (or raw code if unknown), or ``None`` if no
+            PayNow template or sub-tag 01 is present.
+        """
+        paynow = self._find_paynow_template()
+        if paynow is None:
+            return None
+        _, sub_tags = paynow
+        raw = sub_tags.get("01")
+        if raw is None:
+            return None
+        return PROXY_TYPES.get(raw, raw)
+
+    def decode_currency(self) -> str | None:
+        """Return the ISO 4217 alphabetic currency code for Tag 53.
+
+        Maps common numeric ISO 4217 codes (e.g. ``"702"`` -> ``"SGD"``,
+        ``"840"`` -> ``"USD"``).
+
+        Returns:
+            The 3-letter currency code, or ``None`` if Tag 53 is absent or
+            contains an unrecognized code.
+        """
+        code = self._tags.get("53")
+        if code is None:
+            return None
+        return ISO_4217_CURRENCIES.get(code)
+
+    def decode_amount(self) -> str | None:
+        """Return the transaction amount (Tag 54), prefixed with its currency.
+
+        Uses :meth:`decode_currency` to prefix the amount (e.g.
+        ``"SGD 0.01"``). If the currency cannot be resolved, falls back to
+        returning the raw Tag 54 string (e.g. ``"0.01"``). Reflects updates
+        made via :meth:`change_price`.
+
+        Returns:
+            The formatted amount string, or ``None`` if Tag 54 is absent.
+        """
+        amount = self._tags.get("54")
+        if amount is None:
+            return None
+        currency = self.decode_currency()
+        if currency is not None:
+            return f"{currency} {amount}"
+        return amount
+
+    def decode_merchant_name(self) -> str | None:
+        """Return the merchant name (Tag 59).
+
+        SGQR/EMVCo issuers typically truncate the merchant name to 24
+        characters (EMVCo allows up to 25).
+
+        Returns:
+            The merchant name string, or ``None`` if Tag 59 is absent.
+        """
+        return self._tags.get("59")
+
+    def decode_payment_reference(self) -> str | None:
+        """Return the bill / payment reference (Tag 62, sub-tag 01).
+
+        Reads from the internal tag map, so it reflects any changes made via
+        :meth:`change_comments`.
+
+        Returns:
+            The reference text string, or ``None`` if Tag 62 or sub-tag 01 is
+            absent.
+        """
+        tag_62 = self._tags.get("62")
+        if tag_62 is None:
+            return None
+        sub_tags = self._parse_tlv(tag_62)
+        return sub_tags.get("01")
+
+    # aliases
+    decode_uen = decode_proxy_value
