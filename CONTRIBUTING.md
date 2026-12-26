@@ -55,9 +55,10 @@ long-lived API tokens are stored anywhere.
 6. **Tag and push** (the tag must match the version):
 
    ```bash
+   VERSION='0.3.0'
    git switch main && git pull
-   git tag -a v0.3.0 -m "v0.3.0"
-   git push origin v0.3.0
+   git tag -a $VERSION -m "Release $VERSION"
+   git push origin $VERSION
    ```
 
 7. **Create a GitHub Release** from the tag. This triggers the publish workflow.
