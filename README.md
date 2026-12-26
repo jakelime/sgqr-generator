@@ -79,9 +79,35 @@ All `change_*` methods return the generator, so calls can be chained. `qr` alway
 - `output_qrcode(outname="output-qrcode.png", scale=20, border=2)` - saves the QR code image using `segno`. Progress is reported via `logging` (logger `sgqrgen.sgqrgen`, level `INFO`), not `print`.
 - `SgQRGenerator.parse_sgqr(str)`, `SgQRGenerator.build_sgqr(dict)`, `SgQRGenerator.crc16(bytes)` - static helpers for TLV parsing, payload building (with CRC) and checksum.
 
+### Decoders
+
+All decoder methods return `None` when the underlying tag or sub-tag is absent:
+
+- `decode_proxy_type()` - PayNow proxy type (Merchant Account Information Tags `26`–`51`, sub-tag `01`). Maps `"0"` → `"Mobile"`, `"2"` → `"UEN"`, `"3"` → `"VPA"`, or returns the raw code if unrecognized.
+- `decode_proxy_value()` *(alias: `decode_uen`)* - PayNow proxy value (sub-tag `02`), prefixed with its type via `decode_proxy_type()` (e.g. `"UEN: 212312312AXXX"`, `"Mobile: +6598765432"`). Returns the raw sub-tag `02` value if sub-tag `01` is absent.
+- `decode_currency()` - ISO 4217 alphabetic currency code from Tag `53` (e.g. `"702"` → `"SGD"`), or `None` if missing or unrecognized.
+- `decode_amount()` - transaction amount from Tag `54`, prefixed with `decode_currency()` (e.g. `"SGD 0.01"`). Falls back to the raw amount (e.g. `"0.01"`) if the currency cannot be resolved. Reflects updates made via `change_price()`.
+- `decode_merchant_name()` - merchant name from Tag `59` (typically truncated to 24 characters).
+- `decode_payment_reference()` - bill / payment reference from Tag `62`, sub-tag `01`. Reflects updates made via `change_comments()`.
+
+```python
+from sgqrgen import SgQRGenerator
+
+sgqr_str = "00020101021226400009SG.PAYNOW010120213212312312AXXX0301052040000530370254040.015802SG5924HUAT HUAT MONEY COME COM6009Singapore62080104Test630450A4"
+qr_gen = SgQRGenerator(sgqr_str)
+
+print(qr_gen.decode_proxy_type())         # "UEN"
+print(qr_gen.decode_proxy_value())        # "UEN: 212312312AXXX"
+print(qr_gen.decode_currency())           # "SGD"
+print(qr_gen.decode_amount())             # "SGD 0.01"
+print(qr_gen.decode_merchant_name())      # "HUAT HUAT MONEY COME COM"
+print(qr_gen.decode_payment_reference())  # "Test"
+```
+
 ## Features
 
 - **TLV Parsing**: Decodes standard Tag-Length-Value SGQR payloads, including nested templates.
+- **Field Decoding**: Inspect PayNow proxy type/value (UEN or mobile), currency, formatted amount, merchant name, and payment reference directly from any SGQR payload.
 - **Price Modification**: Update the transaction amount (Tag 54) with strict validation (`Decimal`, 2 d.p., greater than zero).
 - **Comment/Reference Update**: Add or update the payment reference (Tag 62 / Sub-tag 01), validated for length and characters.
 - **Locking**: Prevent payers from editing the amount (`lock_amount`) and reference (`lock_comments`).

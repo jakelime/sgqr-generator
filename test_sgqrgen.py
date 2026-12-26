@@ -106,3 +106,118 @@ def test_lock_amount_finds_paynow_in_other_merchant_tag():
     parsed = SgQRGenerator.parse_sgqr(gen.qr)
     paynow_subtags = SgQRGenerator._parse_tlv(parsed["27"])
     assert paynow_subtags["03"] == "0"
+
+
+UEN_PAYNOW_SGQR = (
+    "000201"
+    "010212"
+    "26400009SG.PAYNOW010120213202655343KHGS03010"
+    "52040000"
+    "5303702"
+    "54040.01"
+    "5802SG"
+    "5924HIGHER GROUND SPORT CLIM"
+    "6009Singapore"
+    "62080104Test"
+    "630450A4"
+)
+
+
+def test_decoders_uen_paynow():
+    gen = SgQRGenerator(UEN_PAYNOW_SGQR)
+    assert gen.decode_proxy_type() == "UEN"
+    assert gen.decode_proxy_value() == "UEN: 202655343KHGS"
+    assert gen.decode_uen() == "UEN: 202655343KHGS"
+    assert gen.decode_currency() == "SGD"
+    assert gen.decode_amount() == "SGD 0.01"
+    assert gen.decode_merchant_name() == "HIGHER GROUND SPORT CLIM"
+    assert gen.decode_payment_reference() == "Test"
+
+
+def test_decoders_mobile_paynow_and_reference_updates():
+    gen = SgQRGenerator(VALID_PAYNOW_SGQR)
+    assert gen.decode_proxy_type() == "Mobile"
+    assert gen.decode_proxy_value() == "Mobile: +6598765432"
+    assert gen.decode_currency() == "SGD"
+    assert gen.decode_amount() == "SGD 0.00"
+    assert gen.decode_merchant_name() == "TAN AH GAO"
+    assert gen.decode_payment_reference() is None
+
+    gen.change_price(Decimal("8.00"))
+    assert gen.decode_amount() == "SGD 8.00"
+
+    gen.change_comments("membership")
+    assert gen.decode_payment_reference() == "membership"
+
+    gen.change_comments("")
+    assert gen.decode_payment_reference() is None
+
+
+def test_decoders_find_paynow_in_other_merchant_tag():
+    sgqr = (
+        "000201"
+        "010211"
+        "27380009SG.PAYNOW010100211+659876543203011"
+        "5303702"
+        "5802SG"
+        "63040000"
+    )
+    gen = SgQRGenerator(sgqr)
+    assert gen.decode_proxy_type() == "Mobile"
+    assert gen.decode_proxy_value() == "Mobile: +6598765432"
+
+
+def test_decoders_missing_fields_return_none():
+    minimal_sgqr = "00020101021153037025802SG63040000"
+    gen = SgQRGenerator(minimal_sgqr)
+    assert gen.decode_proxy_type() is None
+    assert gen.decode_proxy_value() is None
+    assert gen.decode_uen() is None
+    assert gen.decode_currency() == "SGD"
+    assert gen.decode_amount() is None
+    assert gen.decode_merchant_name() is None
+    assert gen.decode_payment_reference() is None
+
+
+def test_decode_proxy_type_unknown_code_returns_raw():
+    sgqr = (
+        "000201"
+        "010211"
+        "26380009SG.PAYNOW010190211+659876543203011"
+        "5303702"
+        "5802SG"
+        "63040000"
+    )
+    gen = SgQRGenerator(sgqr)
+    assert gen.decode_proxy_type() == "9"
+
+
+def test_decode_proxy_value_without_proxy_type_returns_raw():
+    sgqr = (
+        "000201"
+        "010211"
+        "26330009SG.PAYNOW0211+659876543203011"
+        "5303702"
+        "5802SG"
+        "63040000"
+    )
+    gen = SgQRGenerator(sgqr)
+    assert gen.decode_proxy_type() is None
+    assert gen.decode_proxy_value() == "+6598765432"
+
+
+def test_decode_currency_and_amount_variants():
+    usd_sgqr = "000201010211530384054040.015802SG63040000"
+    gen_usd = SgQRGenerator(usd_sgqr)
+    assert gen_usd.decode_currency() == "USD"
+    assert gen_usd.decode_amount() == "USD 0.01"
+
+    missing_currency_sgqr = "00020101021154040.015802SG63040000"
+    gen_missing = SgQRGenerator(missing_currency_sgqr)
+    assert gen_missing.decode_currency() is None
+    assert gen_missing.decode_amount() == "0.01"
+
+    unknown_currency_sgqr = "000201010211530399954040.015802SG63040000"
+    gen_unknown = SgQRGenerator(unknown_currency_sgqr)
+    assert gen_unknown.decode_currency() is None
+    assert gen_unknown.decode_amount() == "0.01"
