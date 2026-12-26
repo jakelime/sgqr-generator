@@ -56,13 +56,14 @@ uv add sgqrgen
 
 ## API
 
-### `SgQRGenerator(initial_sgqr_str, lock_comments=True, lock_amount=True)`
+### `SgQRGenerator(initial_sgqr_str, lock_comments=True, lock_amount=True, expiry_date=None)`
 
 | Parameter | Description |
 | --- | --- |
 | `initial_sgqr_str` | Existing SGQR payload. Must not be empty. The CRC is recomputed. |
 | `lock_comments` | `True` marks the QR as dynamic (Tag 01 = `12`) so banking apps treat the reference as read-only; `False` marks it static (`11`). |
 | `lock_amount` | `True` sets the PayNow "amount editable" flag (sub-tag 03 of the `SG.PAYNOW` template) to `0` (locked); `False` sets it to `1` (editable). |
+| `expiry_date` | Optional PayNow expiry date (sub-tag `04`) in `YYYYMMDD` format. When `None` (default), sub-tag `04` is omitted entirely so the QR does not expire per the PayNow spec. Any invalid non-`YYYYMMDD` sub-tag `04` value in `initial_sgqr_str` (such as `"31129999"`) is stripped with a warning. |
 
 > [!NOTE]
 > The amount lock is an explicit flag in the PayNow spec. There is no dedicated "lock reference" flag, so `lock_comments` relies on the dynamic-QR marker; how the reference is displayed is up to each banking app. `lock_amount` only takes effect if the payload contains a PayNow template.
@@ -76,6 +77,12 @@ All `change_*` methods return the generator, so calls can be chained. `qr` alway
   - Raises `ValueError` if it does not have exactly 2 decimal places, or is zero or negative.
 - `change_comments(msg: str = "")` - sets the payment reference (Tag 62, sub-tag 01). An empty string removes it.
   - Raises `ValueError` if `msg` is longer than 25 characters or contains characters other than ASCII letters, digits, space, `_` and `-`.
+- `change_expiry(expiry_date: str | None = None)` - sets the PayNow expiry date (sub-tag `04`) in `YYYYMMDD` format, or omits sub-tag `04` when `None` so the QR does not expire.
+  - Raises `TypeError` if `expiry_date` is not a `str` or `None`.
+  - Raises `ValueError` if `expiry_date` is not a valid 8-digit ASCII `YYYYMMDD` calendar date.
+- `change_merchant_name(name: str)` - sets the merchant name (Tag `59`).
+  - Raises `TypeError` if `name` is not a `str`.
+  - Raises `ValueError` if `name` is empty/whitespace-only, longer than 25 characters, or contains non-printable/non-ASCII characters.
 - `output_qrcode(outname="output-qrcode.png", scale=20, border=2)` - saves the QR code image using `segno`. Progress is reported via `logging` (logger `sgqrgen.sgqrgen`, level `INFO`), not `print`.
 - `SgQRGenerator.parse_sgqr(str)`, `SgQRGenerator.build_sgqr(dict)`, `SgQRGenerator.crc16(bytes)` - static helpers for TLV parsing, payload building (with CRC) and checksum.
 
@@ -88,6 +95,7 @@ All decoder methods return `None` when the underlying tag or sub-tag is absent:
 - `decode_currency()` - ISO 4217 alphabetic currency code from Tag `53` (e.g. `"702"` → `"SGD"`), or `None` if missing or unrecognized.
 - `decode_amount()` - transaction amount from Tag `54`, prefixed with `decode_currency()` (e.g. `"SGD 0.01"`). Falls back to the raw amount (e.g. `"0.01"`) if the currency cannot be resolved. Reflects updates made via `change_price()`.
 - `decode_merchant_name()` - merchant name from Tag `59` (typically truncated to 24 characters).
+- `decode_expiry()` - PayNow expiry date from sub-tag `04` in `YYYYMMDD` format, or `None` if absent. Reflects updates made via `change_expiry()`.
 - `decode_payment_reference()` - bill / payment reference from Tag `62`, sub-tag `01`. Reflects updates made via `change_comments()`.
 
 ```python

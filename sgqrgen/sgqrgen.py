@@ -34,6 +34,7 @@ Typical usage::
 
 import logging
 import re
+from datetime import date
 from decimal import Decimal
 
 import segno
@@ -45,6 +46,79 @@ lg = logging.getLogger(__name__)
 # Matches any character outside ASCII alphanumeric, literal space, underscore, or hyphen.
 # The hyphen stays at the end so it is treated literally; a literal space rejects \t and \n.
 _INVALID_CHARS_PATTERN = re.compile(r"[^A-Za-z0-9 _-]")
+# Matches exactly 8 ASCII digits (YYYYMMDD), rejecting Unicode digits that \d would allow.
+_EXPIRY_DATE_PATTERN = re.compile(r"^[0-9]{8}$")
+# Matches any character outside EMVCo printable ASCII (0x20-0x7E).
+_INVALID_MERCHANT_NAME_CHARS_PATTERN = re.compile(r"[^\x20-\x7E]")
+
+
+def validate_expiry_date(expiry_date: str) -> str:
+    """Validate that a PayNow expiry date string is a valid calendar date in YYYYMMDD format.
+
+    Args:
+        expiry_date: Date string expected to contain 8 ASCII digits (``YYYYMMDD``).
+
+    Returns:
+        The original validated expiry date string unchanged.
+
+    Raises:
+        TypeError: If ``expiry_date`` is not a ``str``.
+        ValueError: If ``expiry_date`` is not an 8-digit ASCII string or does not
+            represent a valid calendar date.
+    """
+    if not isinstance(expiry_date, str):
+        raise TypeError("expiry_date must be a str in YYYYMMDD format")
+    if not _EXPIRY_DATE_PATTERN.fullmatch(expiry_date):
+        raise ValueError(
+            f"Invalid expiry_date {expiry_date!r}: must be an 8-digit YYYYMMDD string"
+        )
+    year = int(expiry_date[0:4])
+    month = int(expiry_date[4:6])
+    day = int(expiry_date[6:8])
+    try:
+        date(year, month, day)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid expiry_date {expiry_date!r}: not a valid calendar date in YYYYMMDD format"
+        ) from exc
+    return expiry_date
+
+
+def validate_merchant_name(name: str, allowed_length: int = 25) -> str:
+    """Validate a merchant name (EMVCo Tag 59).
+
+    Allows printable ASCII characters (``0x20``-``0x7E``) up to
+    ``allowed_length`` characters, rejecting empty/whitespace-only names,
+    control characters, and non-ASCII characters.
+
+    Args:
+        name: The merchant name string to validate.
+        allowed_length: Maximum allowed length (default 25 per EMVCo).
+
+    Returns:
+        The original validated merchant name string unchanged.
+
+    Raises:
+        TypeError: If ``name`` is not a ``str``.
+        ValueError: If ``name`` is empty/whitespace-only, contains disallowed
+            characters, or exceeds ``allowed_length``.
+    """
+    if not isinstance(name, str):
+        raise TypeError("merchant name must be a str")
+    if not name or not name.strip():
+        raise ValueError("merchant name cannot be empty")
+    if match := _INVALID_MERCHANT_NAME_CHARS_PATTERN.search(name):
+        unique_invalid = "".join(
+            dict.fromkeys(
+                _INVALID_MERCHANT_NAME_CHARS_PATTERN.findall(name, match.start())
+            )
+        )
+        raise ValueError(f"Invalid characters found: {unique_invalid!r}")
+    if len(name) > allowed_length:
+        raise ValueError(
+            f"Length of merchant name must not exceed {allowed_length} characters."
+        )
+    return name
 
 
 def validate_comments(text: str, allowed_length: int = 25) -> str:
@@ -106,6 +180,8 @@ class SgQRGenerator:
             non-editable in the payer's banking app.
         lock_amount: Whether the amount (Tag 54) should be non-editable in
             the payer's banking app.
+        expiry_date: The PayNow expiry date (sub-tag 04) in ``YYYYMMDD``
+            format, or ``None`` if omitted so the QR does not expire.
     """
 
     def __init__(
@@ -113,8 +189,9 @@ class SgQRGenerator:
         initial_sgqr_str: str,
         lock_comments: bool = True,
         lock_amount: bool = True,
+        expiry_date: str | None = None,
     ):
-        """Parse ``initial_sgqr_str`` and apply the requested lock settings.
+        """Parse ``initial_sgqr_str`` and apply the requested lock and expiry settings.
 
         Args:
             initial_sgqr_str: An existing SGQR payload, typically obtained by
@@ -126,17 +203,29 @@ class SgQRGenerator:
             lock_amount: If True, set the PayNow "amount editable" flag
                 (sub-tag 03) to "0" so the payer cannot change the amount.
                 If False, set it to "1".
+            expiry_date: Optional PayNow expiry date (sub-tag 04) in
+                ``YYYYMMDD`` format. If ``None`` (the default), sub-tag 04 is
+                omitted entirely so the QR does not expire, per the PayNow
+                specification. Any existing invalid non-``YYYYMMDD`` sub-tag 04
+                value in ``initial_sgqr_str`` (such as ``"31129999"``) is
+                stripped with a warning.
 
         Raises:
-            ValueError: If ``initial_sgqr_str`` is empty or None.
+            TypeError: If ``expiry_date`` is not a ``str`` or ``None``.
+            ValueError: If ``initial_sgqr_str`` is empty or None, or if
+                ``expiry_date`` is not a valid ``YYYYMMDD`` calendar date.
         """
         if not initial_sgqr_str:
             raise ValueError("initial_sgqr_str cannot be empty")
+        if expiry_date is not None:
+            validate_expiry_date(expiry_date)
         self.lock_comments = lock_comments
         self.lock_amount = lock_amount
+        self.expiry_date = expiry_date
         # Internal tag -> value map; the source of truth that `qr` is built from.
         self._tags = self.parse_sgqr(initial_sgqr_str)
         self._apply_locks()
+        self._apply_expiry(warn_on_invalid_existing=True)
         self.qr = self.build_sgqr(self._tags)
 
     def _find_paynow_template(self) -> tuple[str, dict[str, str]] | None:
@@ -182,6 +271,36 @@ class SgQRGenerator:
             # Sub-tag 03 (amount editable): "0" = locked, "1" = editable.
             sub_tags["03"] = "0" if self.lock_amount else "1"
             self._tags[tag] = self._build_tlv(sub_tags)
+
+    def _apply_expiry(self, warn_on_invalid_existing: bool = False) -> None:
+        """Apply :attr:`expiry_date` to PayNow sub-tag 04 in the internal tag map.
+
+        When ``warn_on_invalid_existing`` is True and the PayNow template
+        contains an invalid non-``YYYYMMDD`` sub-tag 04 value, a warning is
+        logged and the invalid value is stripped. When :attr:`expiry_date` is
+        ``None``, sub-tag 04 is omitted entirely so the QR does not expire.
+        """
+        paynow = self._find_paynow_template()
+        if paynow is None:
+            if self.expiry_date is not None:
+                lg.warning("No PayNow template found; expiry_date not applied.")
+            return
+        tag, sub_tags = paynow
+        if warn_on_invalid_existing and "04" in sub_tags:
+            existing = sub_tags["04"]
+            try:
+                validate_expiry_date(existing)
+            except ValueError:
+                lg.warning(
+                    "Stripping invalid PayNow expiry date (sub-tag 04): %r (expected YYYYMMDD format)",
+                    existing,
+                )
+                sub_tags.pop("04", None)
+        if self.expiry_date is None:
+            sub_tags.pop("04", None)
+        else:
+            sub_tags["04"] = self.expiry_date
+        self._tags[tag] = self._build_tlv(sub_tags)
 
     @staticmethod
     def _parse_tlv(tlv_str: str, stop_at_crc: bool = False) -> dict[str, str]:
@@ -356,6 +475,48 @@ class SgQRGenerator:
         self.qr = self.build_sgqr(self._tags)
         return self
 
+    def change_expiry(self, expiry_date: str | None = None) -> "SgQRGenerator":
+        """Set or clear the PayNow expiry date (sub-tag 04).
+
+        Args:
+            expiry_date: Expiry date string in ``YYYYMMDD`` format, or
+                ``None`` to omit sub-tag 04 entirely so the QR does not expire.
+
+        Returns:
+            ``self``, for method chaining.
+
+        Raises:
+            TypeError: If ``expiry_date`` is not a ``str`` or ``None``.
+            ValueError: If ``expiry_date`` is not a valid ``YYYYMMDD`` calendar
+                date.
+        """
+        if expiry_date is not None:
+            validate_expiry_date(expiry_date)
+        self.expiry_date = expiry_date
+        self._apply_expiry(warn_on_invalid_existing=False)
+        self.qr = self.build_sgqr(self._tags)
+        return self
+
+    def change_merchant_name(self, name: str) -> "SgQRGenerator":
+        """Set the merchant name (EMVCo Tag 59).
+
+        Args:
+            name: Merchant name using printable ASCII characters (up to 25
+                characters per EMVCo). Cannot be empty or whitespace-only.
+
+        Returns:
+            ``self``, for method chaining.
+
+        Raises:
+            TypeError: If ``name`` is not a ``str``.
+            ValueError: If ``name`` is empty/whitespace-only, contains
+                non-printable or non-ASCII characters, or exceeds 25 chars.
+        """
+        validate_merchant_name(name)
+        self._tags["59"] = name
+        self.qr = self.build_sgqr(self._tags)
+        return self
+
     def output_qrcode(
         self, outname: str = "output-qrcode.png", scale: int = 20, border: int = 2
     ):
@@ -471,6 +632,21 @@ class SgQRGenerator:
             The merchant name string, or ``None`` if Tag 59 is absent.
         """
         return self._tags.get("59")
+
+    def decode_expiry(self) -> str | None:
+        """Return the PayNow expiry date (sub-tag 04) in ``YYYYMMDD`` format.
+
+        Reflects initialization and updates made via :meth:`change_expiry`.
+
+        Returns:
+            The expiry date string, or ``None`` if no PayNow template or
+            sub-tag 04 is present.
+        """
+        paynow = self._find_paynow_template()
+        if paynow is None:
+            return None
+        _, sub_tags = paynow
+        return sub_tags.get("04")
 
     def decode_payment_reference(self) -> str | None:
         """Return the bill / payment reference (Tag 62, sub-tag 01).
